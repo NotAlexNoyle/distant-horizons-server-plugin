@@ -93,6 +93,8 @@ public class DhSupport implements Configurable
 
     protected Map<UUID, PreGenerator> preGenerators = new HashMap<>();
 
+    protected PlayerConfigHandler playerConfigHandler;
+
     public DhSupport(String pluginVersion, String gameVersion)
     {
         this.pluginVersion = pluginVersion;
@@ -129,7 +131,9 @@ public class DhSupport implements Configurable
             throw new RuntimeException("Failed to initialize database!", exception);
         }
 
-        (new PlayerConfigHandler(this, this.pluginMessageHandler)).register();
+        this.playerConfigHandler = new PlayerConfigHandler(this, this.pluginMessageHandler);
+        this.playerConfigHandler.register();
+
         (new LodHandler(this, this.pluginMessageHandler)).register();
 
         this.pluginMessageHandler.onEnable();
@@ -265,6 +269,11 @@ public class DhSupport implements Configurable
     public PluginMessageHandler getPluginMessageHandler()
     {
         return this.pluginMessageHandler;
+    }
+
+    public PlayerConfigHandler getPlayerConfigHandler()
+    {
+        return this.playerConfigHandler;
     }
 
     public void setPluginMessageSender(PluginMessageSender sender)

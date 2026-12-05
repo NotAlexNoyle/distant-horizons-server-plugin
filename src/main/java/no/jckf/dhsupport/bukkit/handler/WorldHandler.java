@@ -56,7 +56,7 @@ public class WorldHandler implements Listener
         this.registerUpdateListeners();
     }
 
-    protected void addWorldInterface(World world)
+    protected BukkitWorldInterface addWorldInterface(World world)
     {
         BukkitWorldInterface worldInterface = new BukkitWorldInterface(this.plugin, world, this.plugin.getDhSupport().getConfig());
 
@@ -65,6 +65,8 @@ public class WorldHandler implements Listener
         worldInterface.doUnsafeThings();
 
         this.plugin.getDhSupport().setWorldInterface(world.getUID(), worldInterface);
+
+        return worldInterface;
     }
 
     protected void removeWorldInterface(World world)
@@ -165,7 +167,9 @@ public class WorldHandler implements Listener
     @EventHandler
     public void onWorldLoad(WorldLoadEvent worldLoad)
     {
-        this.addWorldInterface(worldLoad.getWorld());
+        BukkitWorldInterface worldInterface = this.addWorldInterface(worldLoad.getWorld());
+
+        this.plugin.getDhSupport().getPlayerConfigHandler().onWorldLoad(worldInterface);
     }
 
     @EventHandler
