@@ -573,6 +573,11 @@ public class DhSupport implements Configurable
 
             WorldInterface world = this.getWorldInterface(lodModelToDelete.getWorldId());
 
+            if (world == null) {
+                this.getLodRepository().deleteLodAsync(lodModelToDelete.getWorldId(), lodModelToDelete.getX(), lodModelToDelete.getZ());
+                continue;
+            }
+
             this.debug("Changes detected in " + world.getName() + " " + lodModelToDelete.getX() + " " + lodModelToDelete.getZ() + ".");
 
             this.getLodRepository().lodExistsAsync(lodModelToDelete.getWorldId(), lodModelToDelete.getX(), lodModelToDelete.getZ()).thenAccept((exists) -> {
