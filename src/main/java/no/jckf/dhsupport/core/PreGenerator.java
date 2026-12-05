@@ -102,7 +102,7 @@ public class PreGenerator implements Runnable
                     currentX += directions[dirIndex][0];
                     currentZ += directions[dirIndex][1];
 
-                    if (!this.force && this.dhSupport.lodRepository.lodExists(this.world.getId(), currentX, currentZ)) {
+                    if (!this.force && this.dhSupport.lodRepository.lodExistsAsync(this.world.getId(), currentX, currentZ).join()) {
                         continue;
                     }
 

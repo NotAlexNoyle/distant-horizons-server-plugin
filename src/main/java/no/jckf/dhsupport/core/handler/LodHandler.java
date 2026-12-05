@@ -92,7 +92,7 @@ public class LodHandler
 
             String builderType = config.getString(DhsConfig.BUILDER_TYPE);
 
-            if (builderType.equalsIgnoreCase("none") && !this.dhSupport.getLodRepository().lodExists(worldUuid, position.getX(), position.getZ())) {
+            if (builderType.equalsIgnoreCase("none") && !this.dhSupport.getLodRepository().lodExistsAsync(worldUuid, position.getX(), position.getZ()).join()) {
                 ExceptionMessage exceptionMessage = new ExceptionMessage();
                 exceptionMessage.isResponseTo(requestMessage);
                 exceptionMessage.setTypeId(ExceptionMessage.TYPE_REQUEST_REJECTED);
@@ -101,7 +101,7 @@ public class LodHandler
                 return;
             }
 
-            if (this.dhSupport.isPaused() && !this.dhSupport.getLodRepository().lodExists(worldUuid, position.getX(), position.getZ())) {
+            if (this.dhSupport.isPaused() && !this.dhSupport.getLodRepository().lodExistsAsync(worldUuid, position.getX(), position.getZ()).join()) {
                 ExceptionMessage exceptionMessage = new ExceptionMessage();
                 exceptionMessage.isResponseTo(requestMessage);
                 exceptionMessage.setTypeId(ExceptionMessage.TYPE_REQUEST_REJECTED);
