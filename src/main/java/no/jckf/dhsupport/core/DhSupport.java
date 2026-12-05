@@ -26,6 +26,7 @@ import no.jckf.dhsupport.core.database.Database;
 import no.jckf.dhsupport.core.database.migrations.AddLodVersionColumn;
 import no.jckf.dhsupport.core.database.migrations.CreateLodsTable;
 import no.jckf.dhsupport.core.database.migrations.DeleteLodsBelowVersion3;
+import no.jckf.dhsupport.core.database.migrations.DeleteLodsBelowVersion4;
 import no.jckf.dhsupport.core.database.migrations.DeleteLodsWithoutVersion;
 import no.jckf.dhsupport.core.database.models.LodModel;
 import no.jckf.dhsupport.core.database.repositories.AsyncLodRepository;
@@ -121,6 +122,7 @@ public class DhSupport implements Configurable
             this.database.addMigration(AddLodVersionColumn.class);
             this.database.addMigration(DeleteLodsWithoutVersion.class);
             this.database.addMigration(DeleteLodsBelowVersion3.class);
+            this.database.addMigration(DeleteLodsBelowVersion4.class);
 
             this.database.migrate();
         } catch (Exception exception) {

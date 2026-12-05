@@ -62,6 +62,33 @@ public class Decoder
         return this.input.readLong();
     }
 
+    public int readVarInt()
+    {
+        int value = 0;
+        int shift = 0;
+        byte current;
+
+        do {
+            if (shift >= 32) {
+                throw new IllegalStateException("Varint is too long");
+            }
+
+            current = this.input.readByte();
+
+            value |= (current & 0x7F) << shift;
+            shift += 7;
+        } while ((current & 0x80) != 0);
+
+        return value;
+    }
+
+    public int readZigZagVarInt()
+    {
+        int value = this.readVarInt();
+
+        return (value >>> 1) ^ -(value & 1);
+    }
+
     public String readShortString()
     {
         byte[] chars = new byte[this.input.readShort()];

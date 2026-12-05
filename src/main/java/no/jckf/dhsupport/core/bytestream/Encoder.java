@@ -88,6 +88,25 @@ public class Encoder
         this.output.writeLong(value);
     }
 
+    public void writeVarInt(int value)
+    {
+        if (value < 0) {
+            throw new IllegalArgumentException("Varints can not be negative: " + value);
+        }
+
+        while (value >= 0x80) {
+            this.output.writeByte(value | 0x80);
+            value >>>= 7;
+        }
+
+        this.output.writeByte(value);
+    }
+
+    public void writeZigZagVarInt(int value)
+    {
+        this.writeVarInt((value << 1) ^ (value >> 31));
+    }
+
     public void writeShortString(String value)
     {
         this.output.writeShort(value.length());

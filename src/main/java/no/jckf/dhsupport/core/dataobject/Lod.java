@@ -36,7 +36,7 @@ import java.util.List;
  */
 public class Lod extends DataObject
 {
-    public static int dataFormatVersion = 1;
+    public static int dataFormatVersion = 3;
 
     public static CompressionType compressionType = CompressionType.LZMA2;
 
@@ -69,13 +69,82 @@ public class Lod extends DataObject
 
     protected void encodeData(Encoder encoder)
     {
-        Encoder toCompress = new Encoder(8192);
+        // The outermost columns are sent as adjacent data instead.
+        this.encodeColumns(encoder, 1, Lod.width - 1, 1, Lod.width - 1, 8192);
+    }
 
-        for (List<DataPoint> column : this.columns) {
-            toCompress.writeShort(column.size());
+    /**
+     * Writes the columns in the given area. Max values are exclusive.
+     *
+     * @see FullDataSourceV2DTO#writeDataSourceDataArrayToBlobV2
+     */
+    protected void encodeColumns(Encoder encoder, int minX, int maxX, int minZ, int maxZ, int bufferSize)
+    {
+        Encoder toCompress = new Encoder(bufferSize);
 
-            for (DataPoint dataPoint : column) {
-                dataPoint.encode(toCompress);
+        // 1. Column lengths.
+        for (int x = minX; x < maxX; x++) {
+            for (int z = minZ; z < maxZ; z++) {
+                toCompress.writeVarInt(this.columns.get(x * Lod.width + z).size());
+            }
+        }
+
+        // 2. Mapping IDs, with "has light" and "is discontinuous" bits.
+        // The start of a data point is predicted from the one before it, across column boundaries.
+        int previousStartY = 0;
+
+        for (int x = minX; x < maxX; x++) {
+            for (int z = minZ; z < maxZ; z++) {
+                for (DataPoint dataPoint : this.columns.get(x * Lod.width + z)) {
+                    int startY = dataPoint.getStartY();
+
+                    boolean hasLight = (dataPoint.getBlockLight() | dataPoint.getSkyLight()) != 0;
+                    boolean isDiscontinuous = startY != previousStartY - dataPoint.getHeight();
+
+                    previousStartY = startY;
+
+                    toCompress.writeVarInt((dataPoint.getMappingId() << 2) | (hasLight ? 2 : 0) | (isDiscontinuous ? 1 : 0));
+                }
+            }
+        }
+
+        // 3. Heights.
+        for (int x = minX; x < maxX; x++) {
+            for (int z = minZ; z < maxZ; z++) {
+                for (DataPoint dataPoint : this.columns.get(x * Lod.width + z)) {
+                    toCompress.writeVarInt(dataPoint.getHeight());
+                }
+            }
+        }
+
+        // 4. Start Y, only where the prediction was wrong.
+        previousStartY = 0;
+
+        for (int x = minX; x < maxX; x++) {
+            for (int z = minZ; z < maxZ; z++) {
+                for (DataPoint dataPoint : this.columns.get(x * Lod.width + z)) {
+                    int startY = dataPoint.getStartY();
+                    int expectedStartY = previousStartY - dataPoint.getHeight();
+
+                    if (startY != expectedStartY) {
+                        toCompress.writeZigZagVarInt(startY - expectedStartY);
+                    }
+
+                    previousStartY = startY;
+                }
+            }
+        }
+
+        // 5. Packed light, only for lit data points.
+        for (int x = minX; x < maxX; x++) {
+            for (int z = minZ; z < maxZ; z++) {
+                for (DataPoint dataPoint : this.columns.get(x * Lod.width + z)) {
+                    int packedLight = (dataPoint.getBlockLight() << 4) | dataPoint.getSkyLight();
+
+                    if (packedLight != 0) {
+                        toCompress.writeByte(packedLight);
+                    }
+                }
             }
         }
 
@@ -87,10 +156,10 @@ public class Lod extends DataObject
 
     protected void encodeAdjacentData(Encoder encoder)
     {
-        encoder.writeInt(0);
-        encoder.writeInt(0);
-        encoder.writeInt(0);
-        encoder.writeInt(0);
+        this.encodeColumns(encoder, 0, Lod.width, 0, 1, 512); // North
+        this.encodeColumns(encoder, 0, Lod.width, Lod.width - 1, Lod.width, 512); // South
+        this.encodeColumns(encoder, Lod.width - 1, Lod.width, 0, Lod.width, 512); // East
+        this.encodeColumns(encoder, 0, 1, 0, Lod.width, 512); // West
     }
 
     protected void encodeColumnGenerationStep(Encoder encoder)

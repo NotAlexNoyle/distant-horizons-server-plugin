@@ -22,7 +22,7 @@ import java.util.UUID;
 
 public class LodModel extends Model
 {
-    public static int VERSION = 3;
+    public static int VERSION = 4;
 
     public static LodModel create()
     {

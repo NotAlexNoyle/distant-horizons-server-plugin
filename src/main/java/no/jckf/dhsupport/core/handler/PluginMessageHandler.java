@@ -40,7 +40,7 @@ public class PluginMessageHandler
 
     public final String pluginChannel = "distant_horizons:msg";
 
-    public final short protocolVersion = 16;
+    public final short protocolVersion = 17;
 
     private EventBus<PluginMessage> eventBus;
 
