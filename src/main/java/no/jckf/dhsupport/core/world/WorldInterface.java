@@ -35,6 +35,10 @@ public interface WorldInterface extends Configurable
 
     String getKey();
 
+    String getLevelKey();
+
+    String getServerKey();
+
     double getCoordinateScale();
 
     @Nullable Integer getWorldBorderX();
@@ -42,6 +46,8 @@ public interface WorldInterface extends Configurable
     @Nullable Integer getWorldBorderZ();
 
     @Nullable Integer getWorldBorderRadius();
+
+    boolean isInsideWorldBorder(int x, int z, int area);
 
     void setDummyMode(boolean enable);
 

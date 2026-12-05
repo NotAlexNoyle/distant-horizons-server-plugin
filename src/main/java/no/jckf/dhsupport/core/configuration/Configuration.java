@@ -21,7 +21,6 @@ package no.jckf.dhsupport.core.configuration;
 import org.checkerframework.checker.nullness.qual.PolyNull;
 
 import javax.annotation.Nullable;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +33,11 @@ public class Configuration
     public void clear()
     {
         this.variables.clear();
+    }
+
+    public void clear(String prefix)
+    {
+        this.variables.keySet().removeIf((key) -> key.startsWith(prefix));
     }
 
     public boolean has(String key)
@@ -118,5 +122,10 @@ public class Configuration
     public int increment(String key)
     {
         return (int) this.variables.compute(key, (k, v) -> v == null ? 1 : (int) v + 1);
+    }
+
+    public int decrement(String key)
+    {
+        return (int) this.variables.compute(key, (k, v) -> v == null ? -1 : (int) v - 1);
     }
 }

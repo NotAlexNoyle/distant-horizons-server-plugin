@@ -22,11 +22,12 @@ import no.jckf.dhsupport.core.Coordinates;
 import no.jckf.dhsupport.core.Utils;
 import no.jckf.dhsupport.core.configuration.Configuration;
 import no.jckf.dhsupport.core.configuration.DhsConfig;
-import no.jckf.dhsupport.core.configuration.WorldConfiguration;
 import no.jckf.dhsupport.core.scheduling.Scheduler;
+import no.jckf.dhsupport.core.world.AbstractWorldInterface;
 import no.jckf.dhsupport.core.world.MaterialRecord;
 import no.jckf.dhsupport.core.world.WorldInterface;
 import org.bukkit.*;
+import org.bukkit.block.data.BlockData;
 
 import javax.annotation.Nullable;
 import java.io.File;
@@ -34,9 +35,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
-public class BukkitWorldInterface implements WorldInterface
+public class BukkitWorldInterface extends AbstractWorldInterface
 {
     protected static boolean BIOME_KEY_WARNING_SENT = false;
 
@@ -46,13 +48,7 @@ public class BukkitWorldInterface implements WorldInterface
 
     protected World world;
 
-    protected Configuration config;
-
-    protected WorldConfiguration worldConfig;
-
     protected Logger logger;
-
-    protected boolean dummyMode = false;
 
     protected Map<Integer, String> dummyColumn;
 
@@ -65,7 +61,11 @@ public class BukkitWorldInterface implements WorldInterface
 
     protected EnumMap<Material, MaterialRecord> materialCache = new EnumMap<>(Material.class);
 
-    protected Map<String, Map<String, String>> propertyCache = new HashMap<>();
+    // Building these is expensive, and a world only has so many block states. Every LOD gets its own instance through
+    // newInstance(), so these are shared between all instances for the same world.
+    protected final Map<BlockData, String> blockStateStrings;
+
+    protected final Map<BlockData, Map<String, String>> blockProperties;
 
     protected UnsafeValues unsafeValues;
 
@@ -80,12 +80,23 @@ public class BukkitWorldInterface implements WorldInterface
 
     protected int lightOffset = 0;
 
+    protected Integer seaLevel;
+
+    protected Integer dummyMaxY;
+
     public BukkitWorldInterface(DhSupportBukkitPlugin plugin, World world, Configuration config)
     {
+        this(plugin, world, config, new ConcurrentHashMap<>(), new ConcurrentHashMap<>());
+    }
+
+    protected BukkitWorldInterface(DhSupportBukkitPlugin plugin, World world, Configuration config, Map<BlockData, String> blockStateStrings, Map<BlockData, Map<String, String>> blockProperties)
+    {
+        super(world.getName(), config);
+
         this.plugin = plugin;
         this.world = world;
-        this.config = config;
-        this.worldConfig = new WorldConfiguration(this, config);
+        this.blockStateStrings = blockStateStrings;
+        this.blockProperties = blockProperties;
 
         this.lightOffset = this.getConfig().getInt(DhsConfig.LIGHT_OFFSET_HACK, this.plugin.getDhSupport().getGameVersion().equals("1.20.1") ? this.world.getMinHeight() : 0);
         this.trustHeightMap = this.getConfig().getBool(DhsConfig.TRUST_HEIGHT_MAP, this.trustHeightMap);
@@ -112,17 +123,21 @@ public class BukkitWorldInterface implements WorldInterface
 
         }
 
-        // Detect if we're running under Paper (or a Paper fork) that has this patch:
-        // https://github.com/PaperMC/Paper/commit/5bf259115c1ce29dd96df5fcf53739c94d39f902
-        try {
-            Class<?> regionAccessor = Class.forName("org.bukkit.RegionAccessor");
+        // Since 1.21.3, biomes come from the registry and report their real keys, custom ones included.
+        // Before that, Biome was an enum and every custom biome was reported as "minecraft:custom".
+        if (org.bukkit.block.Biome.class.isEnum()) {
+            // Detect if we're running under Paper (or a Paper fork) that has this patch:
+            // https://github.com/PaperMC/Paper/commit/5bf259115c1ce29dd96df5fcf53739c94d39f902
+            try {
+                Class<?> regionAccessor = Class.forName("org.bukkit.RegionAccessor");
 
-            this.getBiomeKey = this.unsafeValues.getClass().getMethod("getBiomeKey", regionAccessor, int.class, int.class, int.class);
-        } catch (ClassNotFoundException | NoSuchMethodException e) {
-            if (!BIOME_KEY_WARNING_SENT) {
-                this.getLogger().warning("Custom biomes are not supported on this server.");
+                this.getBiomeKey = this.unsafeValues.getClass().getMethod("getBiomeKey", regionAccessor, int.class, int.class, int.class);
+            } catch (ClassNotFoundException | NoSuchMethodException e) {
+                if (!BIOME_KEY_WARNING_SENT) {
+                    this.getLogger().warning("Custom biomes are not supported on this server.");
 
-                BIOME_KEY_WARNING_SENT = true;
+                    BIOME_KEY_WARNING_SENT = true;
+                }
             }
         }
 
@@ -140,7 +155,7 @@ public class BukkitWorldInterface implements WorldInterface
     @Override
     public WorldInterface newInstance()
     {
-        BukkitWorldInterface newInstance = new BukkitWorldInterface(this.plugin, this.world, this.config);
+        BukkitWorldInterface newInstance = new BukkitWorldInterface(this.plugin, this.world, this.config, this.blockStateStrings, this.blockProperties);
 
         newInstance.setLogger(this.getLogger());
 
@@ -151,13 +166,18 @@ public class BukkitWorldInterface implements WorldInterface
 
     protected ChunkSnapshot getChunk(int x, int z)
     {
+        return this.getChunk(x, z, null);
+    }
+
+    protected ChunkSnapshot getChunk(int x, int z, @Nullable ChunkSnapshot alreadyLoaded)
+    {
         int chunkX = Coordinates.blockToChunk(x);
         int chunkZ = Coordinates.blockToChunk(z);
 
         int sectionX = Coordinates.chunkToSection(chunkX);
         int sectionZ = Coordinates.chunkToSection(chunkZ);
 
-        if (this.sectionX == null) {
+        if (this.sectionX == null || this.sectionZ == null) {
             this.sectionX = sectionX;
             this.sectionZ = sectionZ;
         } else if (this.sectionX != sectionX || this.sectionZ != sectionZ) {
@@ -177,7 +197,9 @@ public class BukkitWorldInterface implements WorldInterface
 
         Scheduler scheduler = this.plugin.getDhSupport().getScheduler();
 
-        if (scheduler.canReadWorldAsync()) {
+        if (alreadyLoaded != null) {
+            chunk = alreadyLoaded;
+        } else if (scheduler.canReadWorldAsync()) {
             chunk = this.world.getChunkAt(chunkX, chunkZ).getChunkSnapshot(true, true, false);
         } else {
             chunk = scheduler.runOnRegionThread(world.getUID(), x, z, () ->
@@ -202,18 +224,6 @@ public class BukkitWorldInterface implements WorldInterface
     }
 
     @Override
-    public String getName()
-    {
-        return this.world.getName();
-    }
-
-    @Override
-    public String getKey()
-    {
-        return this.getName().replaceAll("[^a-zA-Z0-9_-]", "");
-    }
-
-    @Override
     public double getCoordinateScale()
     {
         if (this.getCoordinateScale == null) {
@@ -232,18 +242,6 @@ public class BukkitWorldInterface implements WorldInterface
     protected boolean useVanillaWorldBorder()
     {
         return this.worldConfig.getBool(DhsConfig.USE_VANILLA_WORLD_BORDER, true);
-    }
-
-    @Override
-    public void setDummyMode(boolean enable)
-    {
-        this.dummyMode = enable;
-    }
-
-    @Override
-    public boolean isDummyMode()
-    {
-        return this.dummyMode;
     }
 
     protected Map<Integer, String> buildDummyColumn()
@@ -383,7 +381,13 @@ public class BukkitWorldInterface implements WorldInterface
         int chunkX = Coordinates.blockToChunk(x);
         int chunkZ = Coordinates.blockToChunk(z);
 
-        return this.world.loadChunk(chunkX, chunkZ, false);
+        if (!this.world.loadChunk(chunkX, chunkZ, false)) {
+            return false;
+        }
+
+        this.getChunk(x, z);
+
+        return true;
     }
 
     @Override
@@ -396,7 +400,13 @@ public class BukkitWorldInterface implements WorldInterface
         int chunkX = Coordinates.blockToChunk(x);
         int chunkZ = Coordinates.blockToChunk(z);
 
-        return this.world.loadChunk(chunkX, chunkZ, true);
+        if (!this.world.loadChunk(chunkX, chunkZ, true)) {
+            return false;
+        }
+
+        this.getChunk(x, z);
+
+        return true;
     }
 
     @Override
@@ -414,9 +424,16 @@ public class BukkitWorldInterface implements WorldInterface
         int chunkZ = Coordinates.blockToChunk(z);
 
         try {
-            CompletableFuture<Chunk> chunkFuture = (CompletableFuture<Chunk>) this.getChunkAtAsync.invoke(this.world, chunkX, chunkZ, false);
+            return ((CompletableFuture<Chunk>) this.getChunkAtAsync.invoke(this.world, chunkX, chunkZ, false))
+                .thenApply((chunk) -> {
+                    if (chunk == null) {
+                        return false;
+                    }
 
-            return chunkFuture.thenApply(Objects::nonNull);
+                    this.getChunk(x, z, chunk.getChunkSnapshot(true, true, false));
+
+                    return true;
+                });
         } catch (InvocationTargetException | IllegalAccessException exception) {
             throw new RuntimeException(exception);
         }
@@ -437,9 +454,16 @@ public class BukkitWorldInterface implements WorldInterface
         int chunkZ = Coordinates.blockToChunk(z);
 
         try {
-            CompletableFuture<Chunk> chunkFuture = (CompletableFuture<Chunk>) this.getChunkAtAsync.invoke(this.world, chunkX, chunkZ, true);
+            return ((CompletableFuture<Chunk>) this.getChunkAtAsync.invoke(this.world, chunkX, chunkZ, true))
+                .thenApply((chunk) -> {
+                    if (chunk == null) {
+                        return false;
+                    }
 
-            return chunkFuture.thenApply(Objects::nonNull);
+                    this.getChunk(x, z, chunk.getChunkSnapshot(true, true, false));
+
+                    return true;
+                });
         } catch (InvocationTargetException | IllegalAccessException exception) {
             throw new RuntimeException(exception);
         }
@@ -499,7 +523,11 @@ public class BukkitWorldInterface implements WorldInterface
     @Override
     public int getSeaLevel()
     {
-        return Math.min(Math.max(this.getMinY(), this.world.getSeaLevel()), this.getMaxY());
+        if (this.seaLevel == null) {
+            this.seaLevel = Math.clamp(this.world.getSeaLevel(), this.getMinY(), this.getMaxY() - 1);
+        }
+
+        return this.seaLevel;
     }
 
     @Override
@@ -528,10 +556,14 @@ public class BukkitWorldInterface implements WorldInterface
         }
 
         if (this.isDummyMode()) {
-            return this.getDummyColumn().isEmpty() ? this.getMinY() : Collections.max(this.getDummyColumn().keySet());
+            if (this.dummyMaxY == null) {
+                this.dummyMaxY = this.getDummyColumn().isEmpty() ? this.getMinY() : Collections.max(this.getDummyColumn().keySet());
+            }
+
+            return this.dummyMaxY;
         }
 
-        return this.getChunk(x, z).getHighestBlockYAt(Coordinates.blockToChunkRelative(x), Coordinates.blockToChunkRelative(z));
+        return Math.clamp(this.getChunk(x, z).getHighestBlockYAt(Coordinates.blockToChunkRelative(x), Coordinates.blockToChunkRelative(z)), this.getMinY(), this.getMaxY() - 1);
     }
 
     @Override
@@ -556,12 +588,6 @@ public class BukkitWorldInterface implements WorldInterface
     }
 
     @Override
-    public String getBiomeAt(int x, int z)
-    {
-        return this.getBiomeAt(x, this.getSeaLevel(), z);
-    }
-
-    @Override
     public String getMaterialAt(int x, int y, int z)
     {
         if (this.isDummyMode()) {
@@ -573,8 +599,17 @@ public class BukkitWorldInterface implements WorldInterface
 
     public MaterialRecord getMaterialRecordAt(int x, int y, int z)
     {
+        if (this.isDummyMode()) {
+            return new MaterialRecord(Utils.namespaceKey(this.getDummyMaterialAt(y)), false);
+        }
+
+        return this.getMaterialRecord(this.getChunk(x, z).getBlockType(Coordinates.blockToChunkRelative(x), y, Coordinates.blockToChunkRelative(z)));
+    }
+
+    protected MaterialRecord getMaterialRecord(Material material)
+    {
         return this.materialCache.computeIfAbsent(
-            this.getChunk(x, z).getBlockType(Coordinates.blockToChunkRelative(x), y, Coordinates.blockToChunkRelative(z)),
+            material,
             (mat) -> {
                 String key = Utils.unNamespaceKey(mat.getKey().toString());
                 String mapped = this.config.getString(DhsConfig.MATERIAL_MAP + '.' + key, key);
@@ -587,16 +622,38 @@ public class BukkitWorldInterface implements WorldInterface
         );
     }
 
+    protected BlockData getBlockDataAt(int x, int y, int z)
+    {
+        return this.getChunk(x, z).getBlockData(Coordinates.blockToChunkRelative(x), y, Coordinates.blockToChunkRelative(z));
+    }
+
     @Override
     public String getBlockStateAsStringAt(int x, int y, int z)
     {
-        MaterialRecord materialRecord = this.getMaterialRecordAt(x, y, z);
+        if (this.isDummyMode()) {
+            return this.getMaterialRecordAt(x, y, z).toString();
+        }
 
-        if (this.isDummyMode() || materialRecord.isMapped()) {
+        BlockData blockData = this.getBlockDataAt(x, y, z);
+        String blockStateString = this.blockStateStrings.get(blockData);
+
+        // Check before calling computeIfAbsent(), as the method reference would allocate on every call, even on hits.
+        if (blockStateString == null) {
+            blockStateString = this.blockStateStrings.computeIfAbsent(blockData, this::createBlockStateString);
+        }
+
+        return blockStateString;
+    }
+
+    protected String createBlockStateString(BlockData blockData)
+    {
+        MaterialRecord materialRecord = this.getMaterialRecord(blockData.getMaterial());
+
+        if (materialRecord.isMapped()) {
             return materialRecord.toString();
         }
 
-        Map<String, String> properties = this.getBlockPropertiesAt(x, y, z);
+        Map<String, String> properties = this.getBlockProperties(blockData);
 
         if (properties.isEmpty()) {
             return materialRecord.toString();
@@ -627,13 +684,23 @@ public class BukkitWorldInterface implements WorldInterface
             return Collections.emptyMap();
         }
 
-        String dataString = this.getChunk(x, z).getBlockData(Coordinates.blockToChunkRelative(x), y, Coordinates.blockToChunkRelative(z)).getAsString();
+        return this.getBlockProperties(this.getBlockDataAt(x, y, z));
+    }
 
-        Map<String, String> cached = this.propertyCache.get(dataString);
+    protected Map<String, String> getBlockProperties(BlockData blockData)
+    {
+        Map<String, String> properties = this.blockProperties.get(blockData);
 
-        if (cached != null) {
-            return cached;
+        if (properties == null) {
+            properties = this.blockProperties.computeIfAbsent(blockData, this::parseBlockProperties);
         }
+
+        return properties;
+    }
+
+    protected Map<String, String> parseBlockProperties(BlockData blockData)
+    {
+        String dataString = blockData.getAsString();
 
         int kvStart = dataString.indexOf('[');
 
@@ -653,11 +720,7 @@ public class BukkitWorldInterface implements WorldInterface
             properties.put(kv[0], kv[1]);
         }
 
-        properties = Collections.unmodifiableMap(properties);
-
-        this.propertyCache.put(dataString, properties);
-
-        return properties;
+        return Collections.unmodifiableMap(properties);
     }
 
     @Override
@@ -678,12 +741,6 @@ public class BukkitWorldInterface implements WorldInterface
         }
 
         return (byte) this.getChunk(x, z).getBlockSkyLight(Coordinates.blockToChunkRelative(x), Math.clamp(y + this.lightOffset, this.getMinY(), this.getMaxY() - 1), Coordinates.blockToChunkRelative(z));
-    }
-
-    @Override
-    public Configuration getConfig()
-    {
-        return this.worldConfig;
     }
 
     @Override

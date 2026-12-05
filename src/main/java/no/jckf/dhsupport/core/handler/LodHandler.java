@@ -18,7 +18,6 @@
 
 package no.jckf.dhsupport.core.handler;
 
-import no.jckf.dhsupport.core.Coordinates;
 import no.jckf.dhsupport.core.DhSupport;
 import no.jckf.dhsupport.core.configuration.Configuration;
 import no.jckf.dhsupport.core.configuration.DhsConfig;
@@ -28,9 +27,9 @@ import no.jckf.dhsupport.core.message.plugin.FullDataChunkMessage;
 import no.jckf.dhsupport.core.message.plugin.FullDataSourceRequestMessage;
 import no.jckf.dhsupport.core.message.plugin.FullDataSourceResponseMessage;
 import no.jckf.dhsupport.core.world.WorldInterface;
-import org.bukkit.Bukkit;
 
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class LodHandler
 {
@@ -39,6 +38,8 @@ public class LodHandler
     protected DhSupport dhSupport;
 
     protected PluginMessageHandler pluginMessageHandler;
+
+    protected AtomicInteger requestsInFlight = new AtomicInteger(0);
 
     public LodHandler(DhSupport dhSupport, PluginMessageHandler pluginMessageHandler)
     {
@@ -60,13 +61,23 @@ public class LodHandler
                 return;
             }
 
-            // TODO: Some sort of Player wrapper or interface object. Bukkit classes should not be imported here.
-            UUID worldUuid = Bukkit.getPlayer(requestMessage.getSender()).getWorld().getUID();
+            Configuration dhsConfig = this.dhSupport.getConfig();
 
-            WorldInterface world = this.dhSupport.getWorldInterface(worldUuid);
+            WorldInterface world = this.dhSupport.getWorldInterfaceByLevelKey(requestMessage.getWorldName());
+
+            if (world == null) {
+                ExceptionMessage exceptionMessage = new ExceptionMessage();
+                exceptionMessage.isResponseTo(requestMessage);
+                exceptionMessage.setTypeId(ExceptionMessage.TYPE_REQUEST_REJECTED);
+                exceptionMessage.setMessage("Unknown level " + requestMessage.getWorldName());
+                this.pluginMessageHandler.sendPluginMessage(requestMessage.getSender(), exceptionMessage);
+                return;
+            }
+
+            UUID worldUuid = world.getId();
 
             Configuration config = world.getConfig();
-            Configuration playerConfig = this.dhSupport.getPlayerConfiguration(requestMessage.getSender());
+            Configuration playerConfig = this.dhSupport.getPlayerConfiguration(requestMessage.getSender(), worldUuid);
 
             if (!config.getBool(DhsConfig.DISTANT_GENERATION_ENABLED) || !playerConfig.getBool(DhsConfig.DISTANT_GENERATION_ENABLED)) {
                 ExceptionMessage exceptionMessage = new ExceptionMessage();
@@ -99,51 +110,44 @@ public class LodHandler
                 return;
             }
 
-            int worldX = Coordinates.sectionToBlock(position.getX());
-            int worldZ = Coordinates.sectionToBlock(position.getZ());
+            int clientRateLimit = playerConfig.getInt(DhsConfig.CLIENT_LOD_REQUEST_CONCURRENCY_LIMIT, 0);
+            int serverRateLimit = dhsConfig.getInt(DhsConfig.SERVER_LOD_REQUEST_CONCURRENCY_LIMIT, 0);
 
-            Integer borderCenterX = world.getWorldBorderX();
-            Integer borderCenterZ = world.getWorldBorderZ();
-            Integer borderRadius = world.getWorldBorderRadius();
+            // The client runs its sync-on-load and generation queues independently, each against its own limit.
+            boolean isSyncRequest = requestMessage.getTimestamp() != null;
 
-            if (borderCenterX != null && borderCenterZ != null && borderRadius != null) {
-                int minX = borderCenterX - borderRadius;
-                int maxX = borderCenterX + borderRadius;
-
-                int minZ = borderCenterZ - borderRadius;
-                int maxZ = borderCenterZ + borderRadius;
-
-                int higherLodX = worldX + 64;
-                int higherLodZ = worldZ + 64;
-
-                if (higherLodX < minX || worldX > maxX || higherLodZ < minZ || worldZ > maxZ) {
-                    ExceptionMessage exceptionMessage = new ExceptionMessage();
-                    exceptionMessage.isResponseTo(requestMessage);
-                    exceptionMessage.setTypeId(ExceptionMessage.TYPE_REQUEST_REJECTED);
-                    exceptionMessage.setMessage("World border");
-                    this.pluginMessageHandler.sendPluginMessage(requestMessage.getSender(), exceptionMessage);
-                    return;
-                }
+            if (isSyncRequest) {
+                clientRateLimit = playerConfig.getInt(DhsConfig.LOGIN_DATA_SYNC_RC_LIMIT, 0);
             }
 
-            /*boolean generate = config.getBool(DhsConfig.GENERATE_NEW_CHUNKS);
+            String activeRequestCounter = isSyncRequest ? "active-sync-requests" : "active-requests";
 
-            if (!generate) {
-                for (int relativeChunkX = 0; relativeChunkX < Lod.width / 16; relativeChunkX++) {
-                    for (int relativeChunkZ = 0; relativeChunkZ < Lod.width / 16; relativeChunkZ++) {
-                        if (!world.chunkExists(worldX + relativeChunkX * 16, worldZ + relativeChunkZ * 16)) {
-                            ExceptionMessage exceptionMessage = new ExceptionMessage();
-                            exceptionMessage.isResponseTo(requestMessage);
-                            exceptionMessage.setTypeId(ExceptionMessage.TYPE_REQUEST_REJECTED);
-                            exceptionMessage.setMessage("Fog of war");
-                            this.pluginMessageHandler.sendPluginMessage(requestMessage.getSender(), exceptionMessage);
-                            return;
-                        }
-                    }
+            boolean exceedsClientRateLimit = playerConfig.increment(activeRequestCounter) > clientRateLimit;
+            boolean exceedsServerRateLimit = serverRateLimit > 0 && this.requestsInFlight.incrementAndGet() > serverRateLimit;
+
+            if (exceedsClientRateLimit || exceedsServerRateLimit) {
+                if (serverRateLimit > 0) {
+                    this.requestsInFlight.decrementAndGet();
                 }
-            }*/
+
+                playerConfig.decrement(activeRequestCounter);
+
+                ExceptionMessage exceptionMessage = new ExceptionMessage();
+                exceptionMessage.isResponseTo(requestMessage);
+                exceptionMessage.setTypeId(ExceptionMessage.TYPE_RATE_LIMITED);
+                exceptionMessage.setMessage("Rate limited by the server");
+                this.pluginMessageHandler.sendPluginMessage(requestMessage.getSender(), exceptionMessage);
+                return;
+            }
 
             this.dhSupport.getLod(worldUuid, position)
+                .whenComplete((lodModel, exception) -> {
+                    if (serverRateLimit > 0) {
+                        this.requestsInFlight.decrementAndGet();
+                    }
+
+                    playerConfig.decrement(activeRequestCounter);
+                })
                 .thenAccept((lodModel) -> {
                     if (lodModel == null) {
                         ExceptionMessage exceptionMessage = new ExceptionMessage();

@@ -27,7 +27,6 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
@@ -48,7 +47,7 @@ public class PlayerHandler implements Listener
         DhSupport dhSupport = this.plugin.getDhSupport();
 
         dhSupport.getScheduler().runOnMainThreadDelayed(() -> {
-            if (dhSupport.getPlayerConfiguration(player.getUniqueId()) != null) {
+            if (dhSupport.getPlayerConfiguration(player.getUniqueId(), player.getWorld().getUID()) != null) {
                 return null;
             }
 
@@ -64,5 +63,6 @@ public class PlayerHandler implements Listener
     public void onPlayerDisconnect(PlayerQuitEvent event)
     {
         this.plugin.getDhSupport().clearPlayerConfiguration(event.getPlayer().getUniqueId());
+        this.plugin.getDhSupport().getPluginMessageHandler().onPlayerDisconnect(event.getPlayer().getUniqueId());
     }
 }

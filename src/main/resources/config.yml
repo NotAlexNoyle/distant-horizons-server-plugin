@@ -14,10 +14,15 @@ render_distance: 1024
 # Default: true
 distant_generation_enabled: true
 
-# Number of parallel LOD requests per client.
+# Maximum number of concurrent LOD requests per client.
 # Required.
 # Default: 20
-full_data_request_concurrency_limit: 20
+client_lod_request_concurrency_limit: 20
+
+# Maximum concurrent LOD requests server-wide, across all players. 0 = unlimited.
+# Optional.
+# Default: 0
+#server_lod_request_concurrency_limit: 100
 
 # Send LOD updates to players in real-time?
 # Required.
@@ -59,6 +64,13 @@ max_data_transfer_speed: 0
 # Optional.
 # Default: true
 #generate_new_chunks_warning: false
+
+# Should new chunks be saved to disk, or should the plugin attempt to discard them?
+# There is no guarantee that the server will respect every discard request, so chunks may still end up saved to disk.
+# Before you consider enabling this feature, please see https://github.com/PaperMC/Paper/issues/14188
+# Optional.
+# Default: false
+#discard_new_chunks: true
 
 # Specs for a fake LOD to send when chunk generation is disabled and LOD requests otherwise would have been rejected.
 # Optional.
@@ -102,11 +114,17 @@ builder_resolution: 2
 # If your server is accessible via multiple different addresses, consider setting a server key to let clients know
 # that even though the address is different; it's the same server.
 # This value must be GLOBALLY UNIQUE! No other server on planet Earth should have the same server key as you.
+# Can only contain letters (a-z, A-Z), digits (0-9), underscores and dashes, and be at most 150 characters long.
 # Optional.
+# Default: empty
 #server_key:
 
 # When running DHS on a proxied server, set this to a value that is unique to this specific server.
+# Each world's level key is this prefix followed by the world name, with all characters except letters (a-z, A-Z),
+# digits (0-9), underscores and dashes removed. The prefix should only use those characters as well, but may end with @.
+# Level keys must be between 1 and 150 characters long, and unique for each world.
 # Optional.
+# Default: empty
 #level_key_prefix:
 
 # Use the vanilla world border of the respective world.
@@ -235,4 +253,4 @@ scheduler_threads: 4
 #debug: true
 
 # Don't touch :)
-config_version: 10
+config_version: 12

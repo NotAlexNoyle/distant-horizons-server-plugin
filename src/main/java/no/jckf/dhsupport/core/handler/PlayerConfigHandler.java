@@ -31,6 +31,8 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 public class PlayerConfigHandler
@@ -53,6 +55,10 @@ public class PlayerConfigHandler
             // TODO: Some sort of Player wrapper or interface object. Bukkit classes should not be imported here.
             Player player = Bukkit.getPlayer(initRequestMessage.getSender());
 
+            if (player == null) {
+                return;
+            }
+
             NamespacedKey worldKey = NamespacedKey.fromString(initRequestMessage.getWorldKey());
 
             // TODO: This too 👎
@@ -72,19 +78,16 @@ public class PlayerConfigHandler
 
             WorldInterface world = this.dhSupport.getWorldInterface(worldUuid);
 
-            Configuration dhsConfig = world.getConfig();
-
-            String levelKeyPrefix = dhsConfig.getString(DhsConfig.LEVEL_KEY_PREFIX);
-            String levelKey = world.getKey();
-
-            if (levelKeyPrefix != null) {
-                levelKey = levelKeyPrefix + levelKey;
+            // Clients would refuse this level init. A warning was logged when the world was loaded.
+            if (!LevelInitMessage.isValidLevelKey(world.getLevelKey())) {
+                this.dhSupport.debug("Not sending level init for world " + world.getName() + " to " + player.getName() + ", as its level key is invalid.");
+                return;
             }
 
             LevelInitMessage levelInitResponse = new LevelInitMessage();
             levelInitResponse.setNamespacedKey(worldKey.toString());
-            levelInitResponse.setServerKey(dhsConfig.getString(DhsConfig.SERVER_KEY, ""));
-            levelInitResponse.setLevelKey(levelKey);
+            levelInitResponse.setServerKey(LevelInitMessage.isValidServerKey(world.getServerKey()) ? world.getServerKey() : "");
+            levelInitResponse.setLevelKey(world.getLevelKey());
             levelInitResponse.setTime(System.currentTimeMillis());
             this.pluginMessageHandler.sendPluginMessage(initRequestMessage.getSender(), levelInitResponse);
         });
@@ -93,69 +96,82 @@ public class PlayerConfigHandler
             // TODO: Some sort of Player wrapper or interface object. Bukkit classes should not be imported here.
             Player player = Bukkit.getPlayer(configMessage.getSender());
 
-            WorldInterface world = this.dhSupport.getWorldInterface(player.getWorld().getUID());
-
-            String permission = USAGE_PERMISSION.formatted(world.getName());
-            boolean dhUseIsAllowed = !player.isPermissionSet(permission) || player.hasPermission(permission);
-
-            Configuration dhsConfig = world.getConfig();
-
-            Configuration clientConfig = configMessage.toConfiguration();
-
-            // This is not very flexible, but will do for now.
-            for (String key : RemotePlayerConfigMessage.KEYS) {
-                //this.dhSupport.getLogger().info("Config key " + key + ":");
-
-                Object dhsValue = dhsConfig.get(key);
-                Object clientValue = clientConfig.get(key);
-                Object keepValue = null;
-
-                if (key.equals(DhsConfig.DISTANT_GENERATION_ENABLED)) {
-                    if (dhUseIsAllowed) {
-                        if (!(boolean) clientValue) {
-                            player.sendMessage(ChatColor.GOLD + "This server supports Distant Horizons, but you have disabled Distant Generation in your DH settings.");
-                        }
-                    } else {
-                        this.dhSupport.info("Player " + player.getName() + " has been denied the use of Distant Horizons through permissions.");
-
-                        keepValue = false;
-                    }
-                }
-
-                if (key.equals(DhsConfig.REAL_TIME_UPDATES_ENABLED) && !dhUseIsAllowed) {
-                    keepValue = false;
-                }
-
-                // TODO: This is ugly. Move to comparator closures like in DH.
-                if (key.equals(DhsConfig.BORDER_CENTER_X)) {
-                    keepValue = world.getWorldBorderX();
-                } else if (key.equals(DhsConfig.BORDER_CENTER_Z)) {
-                    keepValue = world.getWorldBorderZ();
-                } else if(key.equals(DhsConfig.BORDER_RADIUS)) {
-                    keepValue = world.getWorldBorderRadius();
-                }
-
-                if (keepValue == null) {
-                    if (dhsValue instanceof Boolean dhsBool && clientValue instanceof Boolean clientBool) {
-                        keepValue = dhsBool && clientBool;
-
-                        //this.dhSupport.getLogger().info("    Server " + (dhsBool ? "Y" : "N") + " or client " + (clientBool ? "Y" : "N") + " = " + ((boolean) keepValue ? "Y" : "N"));
-                    } else if (dhsValue instanceof Integer dhsInt && clientValue instanceof Integer clientInt) {
-                        keepValue = dhsInt < clientInt ? dhsInt : clientInt;
-
-                        //this.dhSupport.getLogger().info("    Server " + dhsInt + " or client " + clientInt + " = " + keepValue);
-                    } else {
-                        //this.dhSupport.getLogger().info("    Uhh... 😵‍💫");
-                    }
-                }
-
-                clientConfig.set(key, keepValue == null ? -1 : keepValue);
+            if (player == null) {
+                return;
             }
 
-            this.dhSupport.setPlayerConfiguration(configMessage.getSender(), clientConfig);
+            Map<UUID, Configuration> playerConfigurations = new HashMap<>();
+
+            for (WorldInterface world : this.dhSupport.getWorldInterfaces().values()) {
+                String permission = USAGE_PERMISSION.formatted(world.getName());
+                boolean dhUseIsAllowed = !player.isPermissionSet(permission) || player.hasPermission(permission);
+
+                Configuration dhsConfig = world.getConfig();
+
+                Configuration clientConfig = configMessage.toConfiguration();
+
+                // This is not very flexible, but will do for now.
+                for (String key : RemotePlayerConfigMessage.KEYS) {
+                    //this.dhSupport.getLogger().info("Config key " + key + ":");
+
+                    Object dhsValue = dhsConfig.get(key);
+                    Object clientValue = clientConfig.get(key);
+                    Object keepValue = null;
+
+                    if (key.equals(DhsConfig.DISTANT_GENERATION_ENABLED)) {
+                        if (dhUseIsAllowed) {
+                            if (!(boolean) clientValue) {
+                                player.sendMessage(ChatColor.GOLD + "This server supports Distant Horizons, but you have disabled Distant Generation in your DH settings.");
+                            }
+                        } else {
+                            this.dhSupport.info("Player " + player.getName() + " has been denied the use of Distant Horizons through permissions.");
+
+                            keepValue = false;
+                        }
+                    }
+
+                    if (key.equals(DhsConfig.REAL_TIME_UPDATES_ENABLED) && !dhUseIsAllowed) {
+                        keepValue = false;
+                    }
+
+                    // If no value was found under the new key, read the old key to see if the server's config file is for an older plugin version.
+                    if (key.equals(DhsConfig.CLIENT_LOD_REQUEST_CONCURRENCY_LIMIT) && dhsValue == null) {
+                        dhsValue = dhsConfig.get(DhsConfig.FULL_DATA_REQUEST_CONCURRENCY_LIMIT);
+                    }
+
+                    // TODO: This is ugly. Move to comparator closures like in DH.
+                    if (key.equals(DhsConfig.BORDER_CENTER_X)) {
+                        keepValue = world.getWorldBorderX();
+                    } else if (key.equals(DhsConfig.BORDER_CENTER_Z)) {
+                        keepValue = world.getWorldBorderZ();
+                    } else if(key.equals(DhsConfig.BORDER_RADIUS)) {
+                        keepValue = world.getWorldBorderRadius();
+                    }
+
+                    if (keepValue == null) {
+                        if (dhsValue instanceof Boolean dhsBool && clientValue instanceof Boolean clientBool) {
+                            keepValue = dhsBool && clientBool;
+
+                            //this.dhSupport.getLogger().info("    Server " + (dhsBool ? "Y" : "N") + " or client " + (clientBool ? "Y" : "N") + " = " + ((boolean) keepValue ? "Y" : "N"));
+                        } else if (dhsValue instanceof Integer dhsInt && clientValue instanceof Integer clientInt) {
+                            keepValue = dhsInt < clientInt ? dhsInt : clientInt;
+
+                            //this.dhSupport.getLogger().info("    Server " + dhsInt + " or client " + clientInt + " = " + keepValue);
+                        } else {
+                            //this.dhSupport.getLogger().info("    Uhh... 😵‍💫");
+                        }
+                    }
+
+                    clientConfig.set(key, keepValue == null ? -1 : keepValue);
+                }
+
+                playerConfigurations.put(world.getId(), clientConfig);
+            }
+
+            this.dhSupport.setPlayerConfiguration(configMessage.getSender(), playerConfigurations);
 
             RemotePlayerConfigMessage configResponse = new RemotePlayerConfigMessage();
-            configResponse.fromConfiguration(clientConfig);
+            configResponse.fromConfiguration(playerConfigurations.get(player.getWorld().getUID()));
 
             this.pluginMessageHandler.sendPluginMessage(configMessage.getSender(), configResponse);
         });

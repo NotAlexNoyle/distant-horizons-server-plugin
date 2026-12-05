@@ -25,6 +25,7 @@ import no.jckf.dhsupport.core.configuration.DhsConfig;
 import no.jckf.dhsupport.core.database.Database;
 import no.jckf.dhsupport.core.database.migrations.AddLodVersionColumn;
 import no.jckf.dhsupport.core.database.migrations.CreateLodsTable;
+import no.jckf.dhsupport.core.database.migrations.DeleteLodsBelowVersion3;
 import no.jckf.dhsupport.core.database.migrations.DeleteLodsWithoutVersion;
 import no.jckf.dhsupport.core.database.models.LodModel;
 import no.jckf.dhsupport.core.database.repositories.AsyncLodRepository;
@@ -36,6 +37,7 @@ import no.jckf.dhsupport.core.handler.PluginMessageHandler;
 import no.jckf.dhsupport.core.lodbuilders.LodBuilder;
 import no.jckf.dhsupport.core.message.plugin.FullDataChunkMessage;
 import no.jckf.dhsupport.core.message.plugin.FullDataPartialUpdateMessage;
+import no.jckf.dhsupport.core.message.plugin.LevelInitMessage;
 import no.jckf.dhsupport.core.message.plugin.PluginMessageSender;
 import no.jckf.dhsupport.core.scheduling.Scheduler;
 import no.jckf.dhsupport.core.world.WorldInterface;
@@ -48,8 +50,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.function.Predicate;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public class DhSupport implements Configurable
@@ -87,7 +88,7 @@ public class DhSupport implements Configurable
 
     protected Map<String, LodModel> touchedLods = new ConcurrentHashMap<>();
 
-    protected Map<UUID, Configuration> playerConfigurations = new HashMap<>();
+    protected Map<UUID, Map<UUID, Configuration>> playerConfigurations = new HashMap<>();
 
     protected Map<UUID, PreGenerator> preGenerators = new HashMap<>();
 
@@ -119,6 +120,7 @@ public class DhSupport implements Configurable
             this.database.addMigration(CreateLodsTable.class);
             this.database.addMigration(AddLodVersionColumn.class);
             this.database.addMigration(DeleteLodsWithoutVersion.class);
+            this.database.addMigration(DeleteLodsBelowVersion3.class);
 
             this.database.migrate();
         } catch (Exception exception) {
@@ -217,13 +219,45 @@ public class DhSupport implements Configurable
             return;
         }
 
+        if (!LevelInitMessage.isValidLevelKey(worldInterface.getLevelKey())) {
+            this.warning("World \"" + worldInterface.getName() + "\" has the level key \"" + worldInterface.getLevelKey() + "\", which Distant Horizons clients don't accept. Distant Horizons is disabled in this world. Level keys can be up to 150 characters of a-z, A-Z, 0-9, _ and -. Rename the world, or change level_key_prefix.");
+        }
+
+        if (!LevelInitMessage.isValidServerKey(worldInterface.getServerKey())) {
+            this.warning("World \"" + worldInterface.getName() + "\" has the server key \"" + worldInterface.getServerKey() + "\", which Distant Horizons clients don't accept. It will not be used. Server keys can be up to 150 characters of a-z, A-Z, 0-9, _ and -.");
+        }
+
+        // Clients tell levels apart by their level key, so two worlds sharing one will get mixed up.
+        for (WorldInterface other : this.worldInterfaces.values()) {
+            if (!other.getId().equals(id) && other.getLevelKey().equals(worldInterface.getLevelKey())) {
+                this.warning("Worlds \"" + other.getName() + "\" and \"" + worldInterface.getName() + "\" have the same level key \"" + worldInterface.getLevelKey() + "\". Distant Horizons can't tell them apart. Rename one of them, or give one a different level_key_prefix.");
+            }
+        }
+
         this.worldInterfaces.put(id, worldInterface);
+    }
+
+    public Map<UUID, WorldInterface> getWorldInterfaces()
+    {
+        return this.worldInterfaces;
     }
 
     @Nullable
     public WorldInterface getWorldInterface(UUID id)
     {
         return this.worldInterfaces.get(id);
+    }
+
+    @Nullable
+    public WorldInterface getWorldInterfaceByLevelKey(String levelKey)
+    {
+        for (WorldInterface world : this.worldInterfaces.values()) {
+            if (world.getLevelKey().equals(levelKey)) {
+                return world;
+            }
+        }
+
+        return null;
     }
 
     public PluginMessageHandler getPluginMessageHandler()
@@ -302,19 +336,21 @@ public class DhSupport implements Configurable
         this.warning("A newer version of the plugin is available.");
     }
 
-    public Map<UUID, Configuration> getPlayerConfigurations()
+    public Map<UUID, Map<UUID, Configuration>> getPlayerConfigurations()
     {
         return this.playerConfigurations;
     }
 
-    public void setPlayerConfiguration(UUID playerId, Configuration playerConfiguration)
+    public void setPlayerConfiguration(UUID playerId, Map<UUID, Configuration> playerConfigurations)
     {
-        this.playerConfigurations.put(playerId, playerConfiguration);
+        this.playerConfigurations.put(playerId, playerConfigurations);
     }
 
-    public Configuration getPlayerConfiguration(UUID playerId)
+    public Configuration getPlayerConfiguration(UUID playerId, UUID worldId)
     {
-        return this.playerConfigurations.get(playerId);
+        Map<UUID, Configuration> configurations = this.playerConfigurations.get(playerId);
+
+        return configurations == null ? null : configurations.get(worldId);
     }
 
     public void clearPlayerConfiguration(UUID playerId)
@@ -393,64 +429,62 @@ public class DhSupport implements Configurable
 
     protected CompletableFuture<LodModel> generateLod(UUID worldId, SectionPosition position, boolean manageChunks)
     {
-        int worldX = Coordinates.sectionToBlock(position.getX());
-        int worldZ = Coordinates.sectionToBlock(position.getZ());
+        int sectionWorldX = Coordinates.sectionToBlock(position.getX());
+        int sectionWorldZ = Coordinates.sectionToBlock(position.getZ());
 
         WorldInterface world = this.getWorldInterface(worldId).newInstance();
 
-        boolean generateNewChunks = world.getConfig().getBool(DhsConfig.GENERATE_NEW_CHUNKS, true);
+        boolean generateNewChunks = world.getConfig().getBool(DhsConfig.GENERATE_NEW_CHUNKS, true) && world.isInsideWorldBorder(sectionWorldX, sectionWorldZ, Lod.width);
 
-        Map<Long, CompletableFuture<Boolean>> loads = new HashMap<>();
+        List<CompletableFuture<Boolean>> loads = new ArrayList<>();
 
         if (manageChunks) {
+            boolean discardNewChunks = world.getConfig().getBool(DhsConfig.DISCARD_NEW_CHUNKS, false);
+
             // Load all the chunks we need for this request.
-            Coordinates.foreachChunkInSection(position.getX(), position.getZ(), (chunkX, chunkZ) -> {
-                if (!world.isChunkLoaded(chunkX, chunkZ)) {
-                    if (generateNewChunks) {
-                        loads.put(Coordinates.pack(chunkX, chunkZ), world.loadOrGenerateChunkAsync(chunkX, chunkZ));
-                    } else {
-                        loads.put(Coordinates.pack(chunkX, chunkZ), world.loadChunkAsync(chunkX, chunkZ));
-                    }
-                }
+            Coordinates.foreachChunkInSection(position.getX(), position.getZ(), (chunkWorldX, chunkWorldZ) -> {
+                final boolean alreadyLoaded = world.isChunkLoaded(chunkWorldX, chunkWorldZ);
+
+                loads.add(
+                    (generateNewChunks ? world.loadOrGenerateChunkAsync(chunkWorldX, chunkWorldZ) : world.loadChunkAsync(chunkWorldX, chunkWorldZ))
+                        .whenComplete((loaded, throwable) -> {
+                            if (!alreadyLoaded) {
+                                if (discardNewChunks) {
+                                    world.discardChunk(chunkWorldX, chunkWorldZ);
+                                } else {
+                                    world.unloadChunkAsync(chunkWorldX, chunkWorldZ);
+                                }
+                            }
+                        })
+                        .exceptionally((throwable -> {
+                            this.warning(throwable.getMessage());
+
+                            return false;
+                        }))
+                );
             });
         }
 
         // Wait for chunk loads, then...
-        return CompletableFuture.allOf(loads.values().toArray(new CompletableFuture[0]))
+        return CompletableFuture.allOf(loads.toArray(new CompletableFuture[0]))
             .thenComposeAsync((asd) -> {
-                boolean loadRejected = loads
-                    .values()
-                    .stream()
-                    .map(loadRequest -> {
-                        try {
-                            return loadRequest.get();
-                        } catch (InterruptedException | ExecutionException exception) {
-                            return false;
-                        }
-                    })
-                    .anyMatch(Predicate.isEqual(false));
+                boolean loadRejected = loads.stream()
+                    .anyMatch((load) -> !load.join());
 
                 if (loadRejected) {
                     // Use dummy chunks instead of real world data.
                     world.setDummyMode(true);
-                } else {
-                    // Prime chunk data in world interface.
-                    Coordinates.foreachChunkInSection(position.getX(), position.getZ(), (chunkX, chunkZ) -> {
-                        world.getMaterialAt(chunkX, world.getSeaLevel(), chunkZ);
-                    });
+                } else if (!manageChunks) {
+                    // This only executes for benchmark runs, and ensures that LOD builders receive a world interface that has already cached the necessary chunks.
+                    // The normal execution path, with manageChunks=true, performs caching during chunk loading.
+                    final int seaLevel = world.getSeaLevel();
+
+                    Coordinates.foreachChunkInSection(
+                        position.getX(),
+                        position.getZ(),
+                        (chunkWorldX, chunkWorldZ) -> world.getMaterialAt(chunkWorldX, seaLevel, chunkWorldZ)
+                    );
                 }
-
-                // Discard the chunks we loaded.
-                this.getScheduler().runOnRegionThread(worldId, worldX, worldZ, () -> {
-                    for (long packed : loads.keySet()) {
-                        world.discardChunk(
-                            Coordinates.unpackX(packed),
-                            Coordinates.unpackZ(packed)
-                        );
-                    }
-
-                    return null;
-                });
 
                 // No LOD was found. Start building a new one.
                 CompletableFuture<Lod> lodFuture = this.queueBuilder(worldId, position, this.getBuilder(world, position));
@@ -490,11 +524,23 @@ public class DhSupport implements Configurable
 
         String key = lodModel.toString();
 
+        // Ignore events triggered during LOD generation.
+        if (this.queuedBuilders.containsKey(key)) {
+            return;
+        }
+
         if (this.touchedLods.containsKey(key)) {
             return;
         }
 
-        this.debug("Touched LOD at " + this.getWorldInterface(worldId).getName() + " " + x + " " + z + (reason == null ? "." : ": " + reason));
+        WorldInterface world = this.getWorldInterface(worldId);
+
+        if (world == null) {
+            this.warning("Received a touch for unloaded world " + worldId + ". Ignoring.");
+            return;
+        }
+
+        this.debug("Touched LOD at " + world.getName() + " " + x + " " + z + (reason == null ? "." : ": " + reason));
 
         this.touchedLods.put(key, lodModel);
     }
@@ -547,12 +593,7 @@ public class DhSupport implements Configurable
                                     return;
                                 }
 
-                                String levelKeyPrefix = worldConfig.getString(DhsConfig.LEVEL_KEY_PREFIX);
-                                String levelKey = world.getKey();
-
-                                if (levelKeyPrefix != null) {
-                                    levelKey = levelKeyPrefix + levelKey;
-                                }
+                                String levelKey = world.getLevelKey();
 
                                 int lodChunkX = Coordinates.sectionToChunk(lodModelToDelete.getX());
                                 int lodChunkZ = Coordinates.sectionToChunk(lodModelToDelete.getZ());
@@ -563,7 +604,7 @@ public class DhSupport implements Configurable
 
                                 // TODO: Don't use Bukkit classes.
                                 for (Player player : Bukkit.getWorld(newLodModel.getWorldId()).getPlayers()) {
-                                    Configuration playerConfig = this.getPlayerConfiguration(player.getUniqueId());
+                                    Configuration playerConfig = this.getPlayerConfiguration(player.getUniqueId(), world.getId());
 
                                     // No config for this player? Probably not using DH.
                                     if (playerConfig == null) {
@@ -642,6 +683,12 @@ public class DhSupport implements Configurable
 
         this.getScheduler().runOnSeparateThread(() -> {
             this.preGenerators.get(world.getId()).run();
+
+            return null;
+        }).exceptionally((exception) -> {
+            this.getLogger().log(Level.WARNING, "Pre-generation of " + world.getName() + " failed.", exception);
+
+            this.stopPreGenerator(world);
 
             return null;
         });

@@ -27,6 +27,9 @@ replay_pid*
 /.idea
 /*.iml
 
+# Visual Studio Code project config
+/.vscode
+
 # Gradle output
 /.gradle
 /build
@@ -34,3 +37,7 @@ replay_pid*
 # Test server
 /server
 /folia
+
+# Testbed downloads and runtime files
+/testbed/.cache
+/testbed/run
